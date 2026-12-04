@@ -7,6 +7,11 @@
     试启动失败则重新冷却；试启动途中被停用的服务会被回收，其迟到的就绪
     信号（旧令牌）不能放行同组，下一次改试另一个服务。
   - collector-c：独立服务，照常重启，不参与组逻辑。
+
+诊断：每次因达到故障阈值进入冷却时发布一份带编号报告（CooldownReport），
+按计数顺序记录触发冷却的各次未就绪退出（服务名/实例标识/退出码等），
+本次运行只保留最近一份；每次启动另写一份实例独立原始日志，供凭报告编号
++ 实例标识下载。主动停用与试启动退出均不写入报告。
 """
 from __future__ import annotations
 
@@ -17,7 +22,7 @@ import os
 import sys
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 log = logging.getLogger("supervisor")
 
@@ -36,9 +41,37 @@ LOG_DIR = os.getenv("LOG_DIR", "/app/logs")
 # 正常环境以 SIGTERM/SIGKILL 为主；在信号受限的环境（如 seccomp 拦截 kill
 # 系统调用的沙箱、容器内 UID 不一致）中，子进程通过轮询控制文件自行退出。
 CONTROL_DIR = os.getenv("CONTROL_DIR", os.path.join(LOG_DIR, "control"))
+# 实例独立原始日志目录（仍位于已挂载的 LOG_DIR 内）：每次启动一份，
+# 按实例标识（就绪令牌）寻址，供诊断报告下载该实例的完整原始日志。
+INSTANCE_LOG_DIR = os.getenv("INSTANCE_LOG_DIR", os.path.join(LOG_DIR, "instances"))
 
 GROUP_SHARED = "shared"
 GROUP_MEMBERS = ("collector-a", "collector-b")
+
+
+@dataclass
+class FailureRecord:
+    """一次触发计数的"未就绪就退出"（按计数顺序累计）。"""
+    seq: int                       # 本组本轮计数中的序号（1 起）
+    service: str
+    instance_id: str               # 即该次启动的就绪令牌
+    pid: int | None
+    exit_code: int | None
+    started_at: float              # wall clock
+    exited_at: float               # wall clock
+    log_path: str                  # 该实例的独立原始日志路径
+    log_size: int                  # 退出时日志字节数
+
+
+@dataclass
+class CooldownReport:
+    """一次"达到故障阈值进入冷却"发布的编号诊断报告。"""
+    report_no: int
+    created_at: float              # wall clock
+    reason: str
+    fail_threshold: int
+    # 触发本次冷却的各次未就绪退出，按计数顺序排列
+    failures: list[FailureRecord] = field(default_factory=list)
 
 
 @dataclass
@@ -56,6 +89,11 @@ class Service:
     next_start_at: float = 0.0         # monotonic，重启退避
     stop_requested: bool = False       # 主动停止标记（不计入故障统计）
     logfile: object | None = None
+    instance_logfile: object | None = None   # 本实例独立原始日志
+    instance_log_path: str | None = None
+    pump_task: asyncio.Task | None = None    # 子进程输出 -> 两份日志的搬运任务
+    started_wall: float | None = None       # wall clock，本次启动时间
+    pid: int | None = None
 
 
 @dataclass
@@ -83,11 +121,17 @@ class Supervisor:
         self.lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
         self._stopping = False
+        # 诊断报告：本次运行只保留最近一份；failure_buffer 为当前计数周期内
+        # 按顺序累计的"未就绪就退出"，计数清零时一并清空。
+        self._failure_buffer: list[FailureRecord] = []
+        self._report_counter = 0
+        self.latest_report: CooldownReport | None = None
 
     # ---------- 生命周期 ----------
     def start(self) -> None:
         os.makedirs(LOG_DIR, exist_ok=True)
         os.makedirs(CONTROL_DIR, exist_ok=True)
+        os.makedirs(INSTANCE_LOG_DIR, exist_ok=True)
         self._task = asyncio.create_task(self._loop())
         log.info("supervisor loop started")
 
@@ -98,6 +142,16 @@ class Supervisor:
         async with self.lock:
             for svc in self.services.values():
                 await self._stop_svc(svc, "shutdown")
+            # 进程已回收，等输出搬运读到 EOF 后再关闭日志文件
+            for svc in self.services.values():
+                if svc.pump_task is not None:
+                    try:
+                        await asyncio.wait_for(svc.pump_task, timeout=5)
+                    except (asyncio.TimeoutError, asyncio.CancelledError):
+                        svc.pump_task.cancel()
+                    svc.pump_task = None
+            for svc in self.services.values():
+                self._close_outputs(svc)
 
     async def _loop(self) -> None:
         while not self._stopping:
@@ -119,7 +173,7 @@ class Supervisor:
         for svc in self.services.values():
             p = svc.proc
             if p is not None and p.returncode is not None:
-                self._on_exit(svc, p.returncode, now)
+                await self._on_exit(svc, p.returncode, now)
 
         # 2) 组状态迁移
         if g.mode == "cooldown" and now >= g.cooldown_until:
@@ -165,9 +219,13 @@ class Supervisor:
             return svc.name == g.trial_service  # 试启动期：只放行试启动服务
         return False                            # 冷却期：全组暂停
 
-    def _on_exit(self, svc: Service, rc: int, now: float) -> None:
+    async def _on_exit(self, svc: Service, rc: int, now: float) -> None:
         was_ready = svc.ready
         intentional = svc.stop_requested
+        # 先固定本实例标识（退出后令牌即作废，迟到就绪会被拒）
+        instance_id = svc.token
+        pid = svc.pid
+        started_wall = svc.started_wall
         svc.proc = None
         svc.ready = False
         svc.stop_requested = False
@@ -175,12 +233,15 @@ class Supervisor:
         svc.last_exit_code = rc
         svc.last_exit_at = time.time()
         svc.next_start_at = now + RESTART_DELAY
-        if svc.logfile is not None:
+        # 等待输出搬运结束并落盘，再关闭两份日志
+        if svc.pump_task is not None:
             try:
-                svc.logfile.close()
-            except Exception:
-                pass
-            svc.logfile = None
+                await asyncio.wait_for(svc.pump_task, timeout=5)
+            except asyncio.TimeoutError:
+                svc.pump_task.cancel()
+            svc.pump_task = None
+        instance_log_path = svc.instance_log_path
+        log_size = self._close_outputs(svc)
         log.warning(
             "%s exited rc=%s was_ready=%s intentional=%s",
             svc.name, rc, was_ready, intentional,
@@ -188,12 +249,25 @@ class Supervisor:
 
         g = self.group
         if svc.group != GROUP_SHARED or intentional:
+            # 主动停用/启用切换/关停导致的退出不写入报告
             return
         if g.mode == "trial" and g.trial_service == svc.name:
-            # 试启动失败 → 重新冷却
+            # 试启动失败 → 重新冷却（不写故障报告：试启动退出不计入）
             self._enter_cooldown(now, f"trial-exit rc={rc}")
         elif g.mode == "normal" and not was_ready:
-            # 组内合计连续"未就绪就退出"
+            # 组内合计连续"未就绪就退出"：按计数顺序记录
+            rec = FailureRecord(
+                seq=g.consecutive_failures + 1,
+                service=svc.name,
+                instance_id=instance_id or "",
+                pid=pid,
+                exit_code=rc,
+                started_at=started_wall or svc.last_exit_at,
+                exited_at=svc.last_exit_at,
+                log_path=instance_log_path or "",
+                log_size=log_size,
+            )
+            self._failure_buffer.append(rec)
             g.consecutive_failures += 1
             log.warning(
                 "shared group consecutive not-ready exits: %d/%d",
@@ -201,7 +275,68 @@ class Supervisor:
             )
             if g.consecutive_failures >= FAIL_THRESHOLD:
                 self._enter_cooldown(now, "threshold-reached")
+                self._publish_report("threshold-reached")
         # cooldown 中的退出（残余进程）不计数
+
+    def _close_outputs(self, svc: Service) -> int:
+        """关闭合并日志与实例日志，返回实例日志最终字节数。"""
+        size = 0
+        for attr in ("logfile", "instance_logfile"):
+            lf = getattr(svc, attr)
+            if lf is not None:
+                try:
+                    lf.flush()
+                    if attr == "instance_logfile":
+                        size = lf.tell()
+                except Exception:
+                    pass
+                try:
+                    lf.close()
+                except Exception:
+                    pass
+                setattr(svc, attr, None)
+        svc.instance_log_path = None
+        return size
+
+    async def _pump_output(self, svc: Service, stream, combined, instance_lf) -> None:
+        """把同一个子进程的输出同时写入合并日志与实例独立原始日志。"""
+        try:
+            while True:
+                chunk = await stream.read(4096)
+                if not chunk:
+                    break
+                try:
+                    combined.write(chunk)
+                except Exception:
+                    log.exception("combined log write failed: %s", svc.name)
+                try:
+                    instance_lf.write(chunk)
+                except Exception:
+                    log.exception("instance log write failed: %s", svc.name)
+        finally:
+            try:
+                combined.flush()
+                instance_lf.flush()
+            except Exception:
+                pass
+
+    def _publish_report(self, reason: str) -> None:
+        """达到故障阈值进入冷却时发布编号报告；仅保留最近一份。"""
+        self._report_counter += 1
+        report = CooldownReport(
+            report_no=self._report_counter,
+            created_at=time.time(),
+            reason=reason,
+            fail_threshold=FAIL_THRESHOLD,
+            failures=list(self._failure_buffer),
+        )
+        self.latest_report = report
+        # 计数清零后重新累计：发布后缓冲清空
+        self._failure_buffer.clear()
+        log.warning(
+            "cooldown report #%d published: %d not-ready exit(s)",
+            report.report_no, len(report.failures),
+        )
 
     def _enter_cooldown(self, now: float, reason: str) -> None:
         g = self.group
@@ -242,14 +377,24 @@ class Supervisor:
             "USE_SHARED_DEP": "1" if svc.group == GROUP_SHARED else "0",
         })
         lf = open(os.path.join(LOG_DIR, f"{svc.name}.log"), "ab", buffering=0)
+        instance_path = os.path.join(
+            INSTANCE_LOG_DIR, f"{svc.name}.{token}.log",
+        )
+        ilf = open(instance_path, "ab", buffering=0)
         try:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-I", COLLECTOR_PATH,
-                env=env, stdout=lf, stderr=asyncio.subprocess.STDOUT,
+                env=env, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
                 cwd=LOG_DIR,
             )
         except Exception:
             lf.close()
+            ilf.close()
+            try:
+                os.unlink(instance_path)
+            except OSError:
+                pass
             log.exception("failed to spawn %s", svc.name)
             return
         svc.proc = proc
@@ -257,9 +402,19 @@ class Supervisor:
         svc.ready = False
         svc.stop_requested = False
         svc.started_at = now
+        svc.started_wall = time.time()
+        svc.pid = proc.pid
         svc.starts += 1
         svc.logfile = lf
-        log.warning("%s started pid=%s (start #%d)", svc.name, proc.pid, svc.starts)
+        svc.instance_logfile = ilf
+        svc.instance_log_path = instance_path
+        svc.pump_task = asyncio.create_task(
+            self._pump_output(svc, proc.stdout, lf, ilf)
+        )
+        log.warning(
+            "%s started pid=%s (start #%d, instance=%s)",
+            svc.name, proc.pid, svc.starts, token,
+        )
 
     async def _stop_svc(self, svc: Service, reason: str) -> None:
         proc = svc.proc
@@ -322,6 +477,7 @@ class Supervisor:
                     # 试启动服务真正就绪 → 放行同组
                     g.mode = "normal"
                     g.consecutive_failures = 0
+                    self._failure_buffer.clear()   # 计数清零，重新累计
                     g.trial_service = None
                     g.trial_token = None
                     g.trial_started_at = None
@@ -330,6 +486,7 @@ class Supervisor:
                     log.warning("trial ready from %s -> group released", name)
                 elif g.mode == "normal":
                     g.consecutive_failures = 0
+                    self._failure_buffer.clear()
                 # cooldown 中收到的就绪（残余进程）不影响组状态
             return 200, {"detail": "ok", "group_released": released}
 
@@ -372,6 +529,80 @@ class Supervisor:
             except (PermissionError, ProcessLookupError):
                 pass
             return True
+
+    # ---------- 诊断报告（API 调用，均持锁，与 reconcile 互斥）----------
+    async def get_report(self, report_no: int) -> tuple[str, CooldownReport | None]:
+        """返回 (状态, 报告)：found | expired | unknown。
+
+        本次运行只保留最近一份报告：编号小于当前编号即已过期；
+        大于当前编号或尚无报告则未知。
+        """
+        async with self.lock:
+            latest = self.latest_report
+            if latest is not None and report_no == latest.report_no:
+                return "found", latest
+            if latest is not None and report_no < latest.report_no:
+                return "expired", latest
+            return "unknown", None
+
+    async def resolve_instance_log(
+        self, report_no: int, instance_id: str,
+    ) -> tuple[str, str | None, str | None]:
+        """凭报告编号 + 实例标识定位该实例的完整原始日志文件。
+
+        仅在锁内做解析；文件传输由调用方在锁外流式进行，因此报告随后被
+        替换也不影响进行中的下载（FileResponse 已持有独立文件句柄）。
+        """
+        async with self.lock:
+            status, report = self.get_report_locked(report_no)
+            if status != "found":
+                return status, None, None
+            for rec in report.failures:
+                if rec.instance_id == instance_id:
+                    if rec.log_path and os.path.isfile(rec.log_path):
+                        filename = f"{rec.service}.{instance_id}.log"
+                        return "found", rec.log_path, filename
+                    return "missing", None, None
+            return "unknown-instance", None, None
+
+    def get_report_locked(
+        self, report_no: int,
+    ) -> tuple[str, CooldownReport | None]:
+        """get_report 的锁内版本（调用方须已持有 self.lock）。"""
+        latest = self.latest_report
+        if latest is not None and report_no == latest.report_no:
+            return "found", latest
+        if latest is not None and report_no < latest.report_no:
+            return "expired", latest
+        return "unknown", None
+
+    async def get_latest_report(self) -> CooldownReport | None:
+        async with self.lock:
+            return self.latest_report
+
+    @staticmethod
+    def report_to_dict(report: CooldownReport) -> dict:
+        return {
+            "report_no": report.report_no,
+            "created_at": report.created_at,
+            "reason": report.reason,
+            "fail_threshold": report.fail_threshold,
+            "failure_count": len(report.failures),
+            "failures": [
+                {
+                    "seq": f.seq,
+                    "service": f.service,
+                    "instance_id": f.instance_id,
+                    "pid": f.pid,
+                    "exit_code": f.exit_code,
+                    "started_at": f.started_at,
+                    "exited_at": f.exited_at,
+                    "log_path": f.log_path,
+                    "log_size": f.log_size,
+                }
+                for f in report.failures
+            ],
+        }
 
     def snapshot(self) -> dict:
         now_m = time.monotonic()
@@ -428,6 +659,12 @@ class Supervisor:
                     "token": g.trial_token if g.mode == "trial" else None,
                 },
                 "note": g.note,
+            },
+            "diagnostics": {
+                "latest_report_no": self.latest_report.report_no if self.latest_report else None,
+                "buffered_not_ready_exits": len(self._failure_buffer),
+                "report_endpoint": "/diagnostics/reports/{report_no}",
+                "log_endpoint": "/diagnostics/reports/{report_no}/instances/{instance_id}/logs",
             },
             "services": svcs,
         }
